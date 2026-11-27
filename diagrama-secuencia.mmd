@@ -1,0 +1,70 @@
+sequenceDiagram
+    autonumber
+    actor U as Usuario / Swagger
+    participant API as conversations.py: send_message
+    participant S as ConversationService
+    participant R as MemoryRepository / SQLite
+    participant G as GuardrailService
+    participant A as AgentService
+    participant P as OpenRouterProvider
+    participant L as OpenRouter / LLM
+    participant T as registry.py / functions.py
+
+    U->>API: POST /api/v1/conversations/id/messages (UUID, body)
+    Note over API: FastAPI y Pydantic validan UUID y body; si falla, HTTP 422
+    API->>S: await reply(id, question, opciones)
+    S->>R: conversation_exists(id)
+    R-->>S: existe o no
+    alt Conversación inexistente
+        S-->>API: ConversationNotFound
+        API-->>U: HTTP 404
+    else Conversación existente
+        S->>G: check_input(question)
+        alt Entrada rechazada
+            G-->>S: GuardrailViolation
+            S-->>API: GuardrailViolation
+            API-->>U: HTTP 422; sin guardar turno
+        else Entrada permitida
+            G-->>S: pregunta normalizada
+            S->>R: list_messages(id, limit=N)
+            R-->>S: últimos N mensajes en orden
+            S->>R: list_memories(id)
+            R-->>S: hechos explícitos
+            S->>A: await ask(pregunta, history, facts, opciones)
+            Note over A: Construye prompt, memorias, historial y pregunta
+            loop Hasta respuesta final o max_steps
+                A->>P: await complete_with_tools(messages, tools, parámetros)
+                P->>L: POST /chat/completions
+                L-->>P: mensaje o tool_calls
+                P-->>A: mensaje del modelo
+                alt LLM solicita herramientas
+                    A->>T: execute_tool(nombre, argumentos, confirm_actions)
+                    Note over T: Verifica nombre, permiso y argumentos; ejecuta función si procede
+                    T-->>A: resultado ok / error
+                    Note over A: Agrega tool_calls y resultados; inicia otra ronda
+                else LLM responde directamente
+                    Note over A: Valida texto no vacío y termina el loop
+                end
+            end
+            alt Error del proveedor, agente o límite de rondas
+                A-->>S: LLMProviderError / AgentExecutionError
+                S-->>API: excepción
+                API-->>U: HTTP 502; sin guardar turno
+            else Respuesta final
+                A-->>S: AgentResult(answer, tools_used)
+                S->>G: check_output(answer)
+                alt Salida rechazada
+                    G-->>S: OutputGuardrailViolation
+                    S-->>API: excepción
+                    API-->>U: HTTP 502; sin guardar turno
+                else Salida permitida
+                    G-->>S: respuesta validada
+                    S->>R: save_turn(id, pregunta, respuesta)
+                    Note over R: INSERT user y assistant en una transacción
+                    R-->>S: confirmación
+                    S-->>API: resultado y número de mensajes de contexto
+                    API-->>U: HTTP 200, answer, model, tools_used, context_messages
+                end
+            end
+        end
+    end
