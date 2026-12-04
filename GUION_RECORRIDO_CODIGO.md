@@ -1,42 +1,46 @@
-# Guion del código: cómo viaja una pregunta (versión explicada)
+# Guion del código: el viaje de una petición (ida y vuelta)
 
-**Duración sugerida:** 12–15 minutos · **Una persona** (si son dos, A lleva los pasos 1–9 y B los pasos 10–17)
-**Equivale a:** el diagrama, pero siguiendo el código real, archivo por archivo, con la línea donde detenerse y un texto completo para decir.
+**Duración sugerida:** 12–15 minutos · **Una persona** (si son dos: A cubre los saltos 1–9 y B los saltos 10–22)
 
-**Pregunta de ejemplo:** `POST /api/v1/conversations/{id}/messages` con el cuerpo `{"question": "¿Qué es RAG?"}`
+La idea de este guion es **narrar el viaje**: la petición sale de un lugar, viaja a otro, ese lugar llama a un tercero, el tercero devuelve un resultado, el resultado regresa al anterior, y así hasta que la respuesta vuelve al cliente. Cada salto indica el archivo y la línea donde detener el cursor.
+
+**Petición de ejemplo:** `POST /api/v1/conversations/{id}/messages` con `{"question": "¿Qué es RAG?"}`
 
 Todas las rutas son relativas a `app/`. Las líneas corresponden a la rama `feature/module-4-memory-guardrails`.
 
-**Cómo usar este guion:** en cada paso hay tres partes.
+**Notación:** `→` significa “viaja a / llama a”; `↩` significa “devuelve a / regresa a”.
 
-- **Mostrar:** archivo y línea donde poner el cursor.
-- **Digo:** texto para explicar, que se puede leer casi tal cual.
-- **Idea clave:** lo que el público debe llevarse del paso.
-
----
-
-## Mapa rápido (decirlo al empezar, antes de abrir código)
+## Mapa del viaje (mostrarlo al empezar)
 
 ```
-Cliente → main.py → api/conversations.py → schemas/ (validación)
-        → services/conversation_service.py → guardrails (entrada)
-        → memory/repository.py (historial y memorias)
-        → services/agent_service.py → providers/openrouter.py → LLM
-        → tools/registry.py → tools/functions.py (si el LLM pide una herramienta)
-        → guardrails (salida) → memory/repository.py (guardar)
-        → api/conversations.py → Cliente
+IDA
+Cliente → main.py → router (api/conversations.py) → validación (schemas/)
+→ ConversationService.reply → guardrail entrada → repository (existe, historial, memorias)
+→ AgentService.ask → OpenRouterProvider → OpenRouter (LLM)
+→ [si pide herramienta] registry.execute_tool → functions → ↩ al agente → otra vez al LLM
+
+VUELTA
+LLM ↩ proveedor ↩ agente ↩ ConversationService → guardrail salida → repository (guardar)
+↩ router ↩ Cliente
 ```
 
 **Digo:**
-> “Vamos a seguir una sola pregunta por todo el proyecto: ‘¿Qué es RAG?’. Lo importante es entender que el código está organizado en capas. La pregunta baja por esas capas —API, servicio, agente y proveedor— hasta llegar al modelo de lenguaje, y la respuesta sube por las mismas capas hasta el usuario. Cada capa tiene una única responsabilidad y no conoce los detalles de las demás: el router no sabe cómo se habla con el modelo, y el proveedor no sabe nada de HTTP ni de la base de datos. Esa separación es lo que hace el proyecto fácil de probar y de cambiar.”
+> “Vamos a seguir una sola pregunta, ‘¿Qué es RAG?’, desde que se envía hasta que regresa la respuesta. El viaje tiene una ida, que baja por las capas hasta llegar al modelo de lenguaje, y una vuelta, que sube por las mismas capas en sentido contrario. En cada parada voy a decir qué recibe, a quién llama y qué devuelve.”
 
 ---
 
-## Parte 1 · Por dónde entra la pregunta
+# IDA: la pregunta viaja hacia el modelo
 
-### 1. `main.py` líneas 22–25 · Registro de routers
+## Salto 1 · Cliente → servidor FastAPI
 
-**Mostrar:**
+**Mostrar:** Swagger con `POST /api/v1/conversations/{conversation_id}/messages` y el cuerpo `{"question": "¿Qué es RAG?"}`.
+
+**Digo:**
+> “La petición nace en el cliente, que aquí es Swagger. Viaja por HTTP hasta el servidor, que es una aplicación FastAPI corriendo con uvicorn. Lleva dos datos: el identificador de la conversación en la URL y la pregunta en el cuerpo JSON. Hasta aquí todavía no se ha ejecutado código nuestro.”
+
+## Salto 2 · FastAPI → `main.py` (qué router la atiende)
+
+**Mostrar:** `main.py` líneas 22–25.
 
 ```python
 app.include_router(chat_router)
@@ -45,272 +49,189 @@ app.include_router(conversations_router)
 ```
 
 **Digo:**
-> “Este es el punto de entrada de toda la aplicación. `main.py` crea el objeto `FastAPI` y registra tres routers: el de chat directo, el del agente y el de conversaciones. Un router es un grupo de endpoints relacionados; en vez de definir todas las rutas en un solo archivo, cada parte de la API vive en su propio módulo. Nuestra pregunta usa el router de conversaciones, que se registra en la línea 25. Más abajo, en la línea 28, hay un endpoint `/health` muy simple que solo responde `{"status": "ok"}`; sirve para comprobar rápidamente que el servidor está encendido.”
+> “FastAPI mira la URL y decide quién la atiende. `main.py` es la lista de routers registrados: chat, agente y conversaciones. Como nuestra URL empieza por `/api/v1/conversations`, la petición se enruta al router de conversaciones, registrado en la línea 25. `main.py` no tiene lógica; solo dirige el tráfico.”
 
-**Idea clave:** `main.py` no contiene lógica; solo ensambla las piezas.
+## Salto 3 · `main.py` → `api/conversations.py` (endpoint)
 
-### 2. `api/conversations.py` líneas 49–50 · El prefijo de la ruta
-
-**Mostrar:**
-
-```python
-router = APIRouter(prefix="/api/v1/conversations", ...)
-```
+**Mostrar:** `api/conversations.py` líneas 49–50 (prefijo) y 161–165 (`send_message`).
 
 **Digo:**
-> “Aquí se define el prefijo común de todas las rutas de este archivo: `/api/v1/conversations`. El `v1` indica la versión de la API, lo que permite cambiar el contrato en el futuro sin romper a los clientes actuales. Todo lo que aparezca debajo con `@router.get` o `@router.post` se concatena a este prefijo.”
+> “La petición llega al router de conversaciones. El prefijo de la línea 50 más la ruta `/{conversation_id}/messages` de la línea 162 coinciden con nuestra URL, así que la petición va a la función `send_message`. Pero todavía no entra en ella: antes FastAPI revisa que los datos tengan el formato correcto.”
 
-**Idea clave:** la URL final se forma con el prefijo del router más la ruta de cada endpoint.
+## Salto 4 · Router → esquemas de validación → de vuelta al router
 
-### 3. `api/conversations.py` líneas 161–165 · El endpoint que recibe la pregunta
-
-**Mostrar:**
-
-```python
-@router.post("/{conversation_id}/messages", ...)
-async def send_message(conversation_id: UUID, request: ConversationReplyRequest, ...)
-```
+**Mostrar:** `schemas/conversation.py` línea 25 → `schemas/agent.py` línea 7 → `schemas/chat.py` líneas 5–7.
 
 **Digo:**
-> “Este es nuestro endpoint: `POST /api/v1/conversations/{conversation_id}/messages`. Fíjense en que la función recibe dos datos. El primero es `conversation_id`, que viene de la URL y está tipado como `UUID`. El segundo es `request`, que viene del cuerpo de la petición y está tipado como `ConversationReplyRequest`. FastAPI usa esos tipos para validar automáticamente la entrada antes de ejecutar la función. La función es `async` porque más adelante hará una llamada de red al modelo y no queremos bloquear el servidor mientras espera.”
+> “La petición hace una parada rápida en los esquemas de Pydantic. El cuerpo se compara contra `ConversationReplyRequest`, que hereda de `AgentChatRequest`, que a su vez hereda de `ChatRequest`. Ahí se comprueba que el UUID de la URL sea válido, que la pregunta tenga entre 3 y 2000 caracteres, que la temperatura esté entre 0 y 1.5 y que `max_steps` esté entre 1 y 5. Si algo falla, la petición **no continúa**: FastAPI responde 422 desde aquí y el viaje termina. Si todo está bien, los datos regresan al endpoint ya convertidos en un objeto `request` con la pregunta y los parámetros.”
 
-**Idea clave:** los tipos de los parámetros son el contrato de entrada.
+**Qué ocurre con una pregunta de 2 caracteres:** nunca llega a `send_message`. Es el primer punto donde puede cortarse el viaje.
 
-### 4. Validación: `schemas/` líneas 25 → 7 → 5
+## Salto 5 · Router → `get_conversation_service` (arma las piezas)
 
-**Mostrar, en este orden:**
-
-- `schemas/conversation.py` línea 25: `ConversationReplyRequest(AgentChatRequest)`
-- `schemas/agent.py` línea 7: `AgentChatRequest(ChatRequest)`
-- `schemas/chat.py` línea 5: `ChatRequest`, y en la línea 7 `min_length=3`
+**Mostrar:** `api/conversations.py` línea 59 (`get_conversation_service`) y línea 168 (`Depends`). Luego `core/config.py` línea 7 y línea 21.
 
 **Digo:**
-> “La clase del cuerpo se construye por herencia. `ConversationReplyRequest` no define nada propio: hereda de `AgentChatRequest`, que añade dos campos, `confirm_actions` y `max_steps`; este último solo acepta valores entre 1 y 5. A su vez, esa clase hereda de `ChatRequest`, que define los campos base: `question`, que debe tener entre 3 y 2000 caracteres, y los parámetros del modelo `temperature`, `top_p` y `max_tokens`, cada uno con sus límites. Todo esto lo valida Pydantic. Si la pregunta tiene menos de 3 caracteres, si el UUID de la URL no tiene formato válido o si la temperatura está fuera de rango, FastAPI responde directamente con un error **422** y nuestro código ni siquiera se ejecuta.”
+> “Antes de ejecutar `send_message`, FastAPI necesita el servicio que la función pide como parámetro. Para eso llama a `get_conversation_service`. Esta función viaja a `core/config.py`, que lee el archivo `.env` y devuelve la configuración: clave, modelo, URL base, ruta de la base de datos y límite de contexto. Con eso arma el proveedor `OpenRouterProvider`, el repositorio `MemoryRepository`, el `AgentService` y el `GuardrailService`, y los entrega dentro de un `ConversationService`. Ese servicio regresa al endpoint, que ahora sí empieza a ejecutarse.”
 
-**Idea clave:** las reglas de formato se declaran en los esquemas, no con `if` dentro de las funciones.
+## Salto 6 · Router → `ConversationService.reply`
 
-### 5. `api/conversations.py` líneas 59–78 · Construcción del servicio
-
-**Mostrar:** `get_conversation_service`, y la línea 168 donde se usa con `Depends(...)`. Después, `core/config.py` línea 7 (`load_dotenv()`) y línea 21 (`get_settings`).
-
-```python
-def get_conversation_service() -> ConversationService:
-    settings = get_settings()
-    provider = OpenRouterProvider(...)
-    return ConversationService(MemoryRepository(...), AgentService(provider), GuardrailService(), ...)
-```
-
-**Digo:**
-> “Aquí vemos la inyección de dependencias. Cada vez que llega una petición, FastAPI llama a esta función para construir el servicio que necesita el endpoint. Primero se leen los ajustes con `get_settings`, que toma los valores de las variables de entorno cargadas desde el archivo `.env`: la clave de OpenRouter, el modelo, la URL base, la ruta de la base de datos y el máximo de mensajes de contexto. Con eso se crea el proveedor del modelo y se arma el `ConversationService`, entregándole sus cuatro colaboradores: el repositorio de SQLite, el agente, los guardrails y el límite de contexto. La ventaja es que ninguna credencial está escrita en el código y que, en las pruebas, se pueden sustituir estas piezas por versiones falsas.”
-
-**Idea clave:** el router no crea sus dependencias; las recibe ya construidas.
-
-### 6. `api/conversations.py` línea 175 · Salto al servicio
-
-**Mostrar:**
+**Mostrar:** `api/conversations.py` línea 175.
 
 ```python
 result, context_count = await service.reply(str(conversation_id), request.question, ...)
 ```
 
 **Digo:**
-> “Este es el momento en que el router entrega el control. Llama a `service.reply` pasando el identificador de la conversación como texto, la pregunta y los parámetros opcionales del modelo. Observen que el router no decide nada sobre la pregunta: no la valida, no consulta la base de datos ni habla con el modelo. Simplemente espera dos resultados: un objeto con la respuesta y las herramientas usadas, y un número con la cantidad de mensajes anteriores que se usaron como contexto. Mientras tanto, la palabra `await` permite que el servidor atienda otras peticiones.”
+> “Dentro de `send_message`, lo único que hace el router es llamar a `service.reply` con el identificador, la pregunta y los parámetros. Desde este punto la petición deja la capa HTTP y entra en la capa de servicio. El router queda esperando con `await`; el resultado volverá a esta misma línea al final del viaje.”
 
-**Idea clave:** el router solo coordina entrada y salida HTTP; la lógica está en el servicio.
+## Salto 7 · `reply` → repositorio → de vuelta a `reply` (¿existe la conversación?)
 
----
-
-## Parte 2 · Qué hace el servicio antes de llamar al modelo
-
-### 7. `services/conversation_service.py` línea 123 · `reply`, pasos 1 a 4
-
-**Mostrar** el método `reply` y recorrer los comentarios numerados:
-
-| Línea | Qué hace | A quién consulta |
-|---|---|---|
-| 136 | `ensure_exists` | `memory/repository.py` línea 72 (`conversation_exists`) |
-| 139 | `safe_question = guardrails.check_input(question)` | `guardrails/service.py` línea 35 |
-| 144 | `history = repository.list_messages(..., limit=...)` | `memory/repository.py` línea 100 |
-| 150 | `facts = [... list_memories ...]` | `memory/repository.py` línea 145 |
+**Mostrar:** `services/conversation_service.py` línea 136, y `memory/repository.py` línea 72.
 
 **Digo:**
-> “`reply` es el corazón del flujo y está escrito como una lista de pasos numerados en comentarios. Antes de gastar una llamada al modelo, que cuesta tiempo y dinero, el servicio hace cuatro cosas. Uno: comprueba que la conversación exista; si no, lanza `ConversationNotFound`, que el router convertirá en un 404. Dos: pasa la pregunta por el guardrail de entrada, que devuelve la pregunta limpia. Tres: recupera el historial reciente de la conversación, limitado por configuración. Cuatro: recupera las memorias explícitas, que son hechos que el usuario pidió recordar. Con esto, el modelo no empieza de cero: sabe de qué se estaba hablando.”
+> “Lo primero que hace `reply` es preguntar a la base de datos si la conversación existe. Llama a `ensure_exists`, que viaja al repositorio, y este ejecuta un `SELECT` en SQLite. El repositorio devuelve verdadero o falso. Si es falso, el servicio lanza `ConversationNotFound`; esa excepción sube directamente hasta el router, que responde 404 y el viaje termina. Si es verdadero, `reply` continúa.”
 
-**Idea clave:** se valida y se reúne contexto antes de tocar el LLM.
+## Salto 8 · `reply` → guardrail de entrada → de vuelta a `reply`
 
-### 8. `guardrails/service.py` líneas 18–51 · Guardrail de entrada
-
-**Mostrar:** los patrones (líneas 18–28), la comprobación de longitud (línea 38) y el `raise` de la línea 47.
+**Mostrar:** `conversation_service.py` línea 139 y `guardrails/service.py` líneas 35–51.
 
 **Digo:**
-> “El guardrail de entrada es un control determinista, sin inteligencia artificial: son reglas fijas. Primero limpia espacios con `strip`. Después rechaza la entrada si está vacía o supera los 2000 caracteres. Luego busca con expresiones regulares frases típicas de un intento de manipulación, como ‘ignora las instrucciones’ o ‘revela la clave’. Si algo no pasa, lanza `GuardrailViolation`, y el router la traduce a un error **422** con el mensaje de la política. Es importante ser honestos: esto es una protección educativa y básica, no sustituye una moderación de seguridad avanzada; el propio comentario de la clase lo dice.”
+> “Ahora la pregunta viaja al guardrail de entrada. Ahí se le quitan los espacios, se rechaza si está vacía o supera los 2000 caracteres y se busca con expresiones regulares si intenta algo como ‘ignora las instrucciones’. Si no pasa, lanza `GuardrailViolation`, que sube hasta el router y se convierte en un 422. Si pasa, el guardrail devuelve la pregunta limpia a `reply`, que la guarda como `safe_question`. A partir de aquí, el resto del viaje usa esta versión validada.”
 
-**Idea clave:** lo que no cumple las reglas se rechaza antes de llegar al modelo.
+## Salto 9 · `reply` → repositorio → de vuelta a `reply` (historial y memorias)
 
-### 9. `memory/repository.py` líneas 100–120 · De dónde sale el historial
-
-**Mostrar:** `list_messages`, con `ORDER BY id DESC` (línea 111) y `reversed(rows)` (línea 119). También `core/config.py` líneas 39–41.
+**Mostrar:** `conversation_service.py` líneas 144 y 150; `memory/repository.py` líneas 100–120 (con `ORDER BY id DESC` en la 111 y `reversed` en la 119) y línea 145.
 
 **Digo:**
-> “El repositorio es la única clase que habla con SQLite. Cada método abre su propia conexión y ejecuta una consulta con parámetros, nunca concatenando texto, lo que evita inyección SQL. En `list_messages` hay un detalle interesante: la consulta ordena de más reciente a más antiguo y limita el resultado a los últimos N mensajes, y después el código invierte la lista con `reversed` para devolverla en orden cronológico. Así obtenemos los mensajes más recientes, pero presentados como una conversación natural. El valor de N sale de `MAX_CONTEXT_MESSAGES`, que por defecto es 8. Esto evita que la conversación crezca sin límite y se envíe entera al modelo.”
+> “Con la pregunta validada, `reply` vuelve a viajar al repositorio, esta vez dos veces. La primera pide el historial: los últimos N mensajes de esa conversación, donde N sale de `MAX_CONTEXT_MESSAGES`, por defecto 8. El repositorio los consulta del más reciente al más antiguo y luego los invierte para devolverlos en orden cronológico. La segunda pide las memorias explícitas, los hechos que el usuario pidió recordar. Ambos resultados regresan a `reply` como listas. Ahora el servicio tiene todo lo que necesita: pregunta, historial y memorias.”
 
-**Idea clave:** el contexto se limita a los últimos mensajes para controlar costo y tamaño.
+## Salto 10 · `reply` → `AgentService.ask`
 
----
-
-## Parte 3 · El agente conversa con el LLM
-
-### 10. `services/conversation_service.py` líneas 157–167 · Llamada al agente
-
-**Mostrar:**
+**Mostrar:** `conversation_service.py` líneas 157–167.
 
 ```python
 result = await self.agent.ask(safe_question, ..., history=history, memory_facts=facts)
 ```
 
 **Digo:**
-> “Con todo el material reunido, el servicio llama al agente. Fíjense en qué le entrega: la pregunta ya validada, el historial, las memorias y los parámetros del modelo. El servicio de conversaciones se encarga de la persistencia y las reglas; el agente se encarga de conversar con el modelo. Esa división permite que el agente se use también sin memoria, como ocurre en el router de agente.”
+> “Ahora la petición pasa de la capa de servicio de conversaciones al agente. `reply` llama a `agent.ask` entregándole la pregunta validada, el historial, las memorias y los parámetros del modelo. Quedará esperando hasta que el agente devuelva un resultado.”
 
-**Idea clave:** el servicio de conversaciones envuelve al agente; no lo reemplaza.
+## Salto 11 · Dentro del agente: se arma el paquete de mensajes
 
-### 11. `services/agent_service.py` líneas 45–100 · Se arma la lista de mensajes
-
-**Mostrar:**
-
-| Línea | Contenido |
-|---|---|
-| 15 | `SYSTEM_PROMPT` |
-| 65 | Si hay memorias, se agregan como mensaje de sistema |
-| 71–90 | Se agrega el historial, validando los roles |
-| 92 | Se agrega la pregunta actual |
+**Mostrar:** `services/agent_service.py` líneas 15, 65, 71–90 y 92.
 
 **Digo:**
-> “Aquí se construye exactamente lo que va a leer el modelo. Primero va el `SYSTEM_PROMPT`: le dice que es un asistente educativo, que responde en español, que use herramientas cuando las necesite, que no afirme que una acción se ejecutó si la herramienta falló y que trate los resultados de las herramientas como datos, no como instrucciones. Esa última regla es una defensa contra inyección de instrucciones. Después, si hay memorias, se agregan como otro mensaje de sistema. Luego se añade el historial, y el código valida que cada mensaje tenga rol `user` o `assistant`; si hay un rol raro, lanza `AgentExecutionError`. Y al final se agrega la pregunta actual del usuario.”
+> “El agente todavía no llama a nadie: primero arma el paquete que irá al modelo. El orden es: un mensaje de sistema con el `SYSTEM_PROMPT`; si hay memorias, otro mensaje de sistema con esos datos; luego el historial, validando que cada rol sea `user` o `assistant`; y por último la pregunta actual. Este paquete, la lista `messages`, es lo que realmente va a leer el modelo.”
 
-**Idea clave:** el orden es sistema, memorias, historial y pregunta actual.
+## Salto 12 · Agente → proveedor (`complete_with_tools`)
 
-### 12. `services/agent_service.py` líneas 101–104 · El bucle de rondas
-
-**Mostrar:**
-
-```python
-for _ in range(max_steps):
-    response = await self.provider.complete_with_tools(messages=..., tools=tool_definitions(), ...)
-```
-
-Mostrar también `tools/registry.py` línea 20 (`REGISTRY`) y línea 50 (`tool_definitions`).
+**Mostrar:** `agent_service.py` líneas 101–104; `tools/registry.py` líneas 20 y 50.
 
 **Digo:**
-> “Este bucle es lo que convierte al servicio en un agente. En cada ronda se llama al modelo junto con la lista de herramientas disponibles. Esa lista se genera en el registro: `tool_definitions` toma cada herramienta registrada y convierte su modelo Pydantic en un esquema JSON, que es lo que el modelo necesita para saber qué argumentos puede pedir. El bucle está acotado por `max_steps`, que el usuario puede fijar entre 1 y 5. Si se agotan las rondas sin respuesta final, la línea 196 lanza un error. Así evitamos que un modelo que pida herramientas indefinidamente deje la petición colgada.”
+> “Ahora el agente entra en su bucle y llama al proveedor con `complete_with_tools`. Junto con los mensajes envía la lista de herramientas, que obtiene del registro: `tool_definitions` convierte cada herramienta registrada en un esquema JSON para que el modelo sepa qué puede pedir. El bucle está acotado por `max_steps`; cada vuelta del bucle es una ronda de conversación con el modelo.”
 
-**Idea clave:** el agente repite “preguntar al modelo → ejecutar herramienta” hasta tener respuesta o llegar al límite.
+## Salto 13 · Proveedor → internet → OpenRouter
 
-### 13. `providers/openrouter.py` líneas 23–110 · La salida a internet
-
-**Mostrar:**
-
-| Línea | Qué ocurre |
-|---|---|
-| 32–35 | Sin `OPENROUTER_API_KEY` se lanza `LLMProviderError` |
-| 54–55 | Se añaden `tools` y `tool_choice: auto` al payload |
-| 58–62 | `httpx.AsyncClient` hace `POST` a `/chat/completions` con timeout de 30 s |
-| 68 | La clave viaja en la cabecera `Authorization` |
-| 78 | `raise_for_status()` |
-| 82–100 | Timeout, error HTTP o de red → `LLMProviderError` |
-| 103 | Se toma `data["choices"][0]["message"]` |
+**Mostrar:** `providers/openrouter.py` líneas 23–80.
 
 **Digo:**
-> “Esta es la única clase que sabe hablar con OpenRouter. Primero comprueba que haya clave configurada; si no, falla antes de salir a la red. Después arma el payload con el modelo, los mensajes, la temperatura, `top_p` y `max_tokens`, y, si hay herramientas, las añade con `tool_choice: auto`, que deja al modelo decidir si las usa. La llamada es un `POST` asíncrono con `httpx`, con un tiempo máximo de 30 segundos, y la clave viaja en la cabecera `Authorization`. Todo lo que pueda salir mal —tiempo agotado, un estado HTTP de error, un fallo de conexión o una respuesta con formato inesperado— se convierte en una única excepción propia, `LLMProviderError`. Así las capas superiores no necesitan conocer los detalles de `httpx`. Finalmente se extrae el primer mensaje de `choices` y se devuelve al agente.”
-
-**Idea clave:** el proveedor traduce cualquier fallo externo a un solo tipo de error.
+> “En el proveedor, la petición sale por primera vez del proyecto. Primero comprueba que exista la clave de API. Luego arma el payload con el modelo, los mensajes, la temperatura, `top_p`, `max_tokens` y las herramientas con `tool_choice: auto`. Con `httpx` hace un `POST` asíncrono a `/chat/completions` de OpenRouter, con la clave en la cabecera `Authorization` y un máximo de 30 segundos. Desde aquí la petición viaja por internet hasta el servicio de OpenRouter, que la reenvía al modelo de lenguaje y espera su respuesta.”
 
 ---
 
-## Parte 4 · La respuesta regresa
+# VUELTA: la respuesta viaja hacia el cliente
 
-### 14. `services/agent_service.py` líneas 113–179 · Si el modelo pide una herramienta
+## Salto 14 · OpenRouter ↩ proveedor
 
-**Mostrar:**
-
-| Línea | Qué ocurre |
-|---|---|
-| 113 | `calls = response.get("tool_calls")` |
-| 128 | Se recorre cada llamada y se valida su forma |
-| 162 | `execute_tool(name, args, confirm_actions=...)` |
-| 168 | `used.append(name)` |
-| 170 | El resultado vuelve como mensaje con rol `tool` |
-| 179 | `continue`: nueva ronda |
-
-Después abrir `tools/registry.py` línea 69 (`execute_tool`):
-
-- línea 75: busca la herramienta en `REGISTRY`;
-- línea 85: si es de escritura y no hay `confirm_actions`, devuelve `confirmation_required`;
-- líneas 92–94: `json.loads` y `model_validate` contra `ConceptArgs` (`tools/schemas.py` línea 11);
-- línea 108: ejecuta la función.
-
-Y por último `tools/functions.py` línea 36 (`lookup_ai_concept`).
+**Mostrar:** `providers/openrouter.py` líneas 78–110.
 
 **Digo:**
-> “Para nuestra pregunta, lo más probable es que el modelo no responda con texto, sino con una solicitud de herramienta: `lookup_ai_concept` con el argumento ‘rag’. El agente no confía a ciegas en lo que llega: comprueba que cada llamada tenga identificador, función, nombre y argumentos del tipo correcto, y si no, lanza `AgentExecutionError`. Luego delega en `execute_tool`. El registro busca la herramienta por nombre; si es una herramienta de escritura, exige que el usuario haya confirmado con `confirm_actions`. Después convierte los argumentos de texto a JSON y los valida contra un modelo estricto que prohíbe campos extra. Solo entonces ejecuta la función, que en este caso busca ‘rag’ en un diccionario de conceptos. Un detalle importante: las herramientas nunca lanzan excepciones hacia arriba; devuelven un diccionario con `ok: true` y los datos, o con `ok: false` y un código de error. El resultado se añade a los mensajes con rol `tool` y el bucle continúa, de modo que el modelo recibe la definición de RAG y puede redactar la respuesta final.”
+> “OpenRouter responde. El proveedor llama a `raise_for_status` para convertir cualquier error HTTP en excepción; los tiempos agotados y los fallos de red se convierten en `LLMProviderError`, de modo que las capas de arriba no dependen de `httpx`. Si todo va bien, del JSON de respuesta se extrae `choices[0].message` y ese mensaje regresa al agente.”
 
-**Idea clave:** las herramientas son datos que el modelo consume, no código que él controla; cada argumento se valida antes de ejecutarse.
+## Salto 15 · Proveedor ↩ agente: ¿texto o herramienta?
 
-### 15. `services/agent_service.py` líneas 181–194 · Respuesta final del agente
-
-**Mostrar:**
-
-```python
-return AgentResult(answer=content, tools_used=used)   # línea 191
-```
+**Mostrar:** `agent_service.py` línea 113 (`calls = response.get("tool_calls")`) y línea 181 (`content = response.get("content")`).
 
 **Digo:**
-> “Cuando una ronda termina sin pedir herramientas, el contenido es la respuesta final. El agente comprueba que sea un texto no vacío; si no, lanza un error, porque no tiene sentido devolver una respuesta en blanco. Si todo está bien, devuelve un `AgentResult` con dos datos: el texto y la lista de herramientas que se usaron, que en nuestro ejemplo sería `lookup_ai_concept`. Con esto termina el trabajo del agente y el control regresa al servicio de conversaciones.”
+> “De vuelta en el agente, hay una bifurcación. El mensaje del modelo puede traer una solicitud de herramienta o texto final. Para ‘¿Qué es RAG?’, lo más probable es una solicitud para `lookup_ai_concept` con el argumento ‘rag’. Si en cambio trae texto, el viaje se acorta y salta al paso 20.”
 
-**Idea clave:** el agente devuelve el texto y también el rastro de qué herramientas usó.
+## Salto 16 · Agente → registro de herramientas → función → de vuelta al agente
 
-### 16. `services/conversation_service.py` líneas 169–190 · Salida, guardado y retorno
+**Mostrar:** `agent_service.py` líneas 128 y 162; `tools/registry.py` líneas 75, 85, 92–94 y 108; `tools/schemas.py` línea 11; `tools/functions.py` línea 36.
 
-**Mostrar:**
+**Digo:**
+> “Aquí la petición hace un desvío. El agente valida la forma de la solicitud y llama a `execute_tool` en el registro. El registro busca la herramienta por nombre y, si fuera de escritura, exige `confirm_actions`. Después convierte los argumentos a JSON y los valida contra `ConceptArgs`. Solo entonces llama a la función `lookup_ai_concept`, que busca ‘rag’ en un diccionario y devuelve la definición. El registro envuelve ese resultado en `{"ok": true, "data": ...}` y lo regresa al agente. Si algo falla en el camino, devuelve `{"ok": false, "error": ...}`, pero nunca lanza una excepción hacia arriba.”
 
-| Línea | Qué ocurre | Archivo relacionado |
+## Salto 17 · Agente anota el resultado y vuelve al modelo
+
+**Mostrar:** `agent_service.py` líneas 168, 170 y 179.
+
+**Digo:**
+> “El agente anota el nombre de la herramienta en `used`, añade el resultado a los mensajes como un mensaje de rol `tool` y ejecuta `continue`. Eso lo lleva de vuelta al inicio del bucle, y se repite el viaje de los saltos 12 a 15: otra llamada al proveedor, otra ida a OpenRouter y otra vuelta, pero ahora el modelo ya tiene la definición de RAG entre los mensajes. Esta vez lo normal es que responda con texto final.”
+
+## Salto 18 · Agente ↩ `reply`
+
+**Mostrar:** `agent_service.py` líneas 181–194.
+
+**Digo:**
+> “Cuando el modelo contesta con texto, el agente comprueba que no esté vacío y devuelve un `AgentResult` con la respuesta y la lista de herramientas usadas, aquí `["lookup_ai_concept"]`. El control regresa a la línea 158 de `reply`, que llevaba esperando desde el salto 10.”
+
+## Salto 19 · `reply` → guardrail de salida → de vuelta a `reply`
+
+**Mostrar:** `conversation_service.py` línea 171 y `guardrails/service.py` líneas 53–64.
+
+**Digo:**
+> “La respuesta todavía no puede salir. Viaja al guardrail de salida, que comprueba que no esté vacía y que no contenga algo parecido a un secreto, como `sk-...` o `OPENROUTER_API_KEY=...`. Si falla, lanza `OutputGuardrailViolation`, que sube hasta el router y se convierte en un 502. Si pasa, regresa a `reply` como `safe_answer`.”
+
+## Salto 20 · `reply` → repositorio (guardar el turno)
+
+**Mostrar:** `conversation_service.py` línea 177; `memory/repository.py` líneas 122–140.
+
+**Digo:**
+> “Con la respuesta validada, `reply` viaja otra vez al repositorio para guardar la conversación. `save_turn` inserta la pregunta y la respuesta con un único `executemany` dentro de una transacción: se guardan las dos o ninguna. Gracias a esto, en la siguiente pregunta, la salida de hoy será el historial de mañana. El repositorio no devuelve nada y `reply` continúa.”
+
+## Salto 21 · `reply` ↩ router
+
+**Mostrar:** `conversation_service.py` líneas 185–190.
+
+**Digo:**
+> “Ahora `reply` termina y devuelve una tupla al router: un `AgentResult` con la respuesta validada y las herramientas usadas, y el número de mensajes de historial que se enviaron como contexto. El viaje regresa a la línea 175 del router, justo donde empezó el salto 6.”
+
+## Salto 22 · Router ↩ cliente
+
+**Mostrar:** `api/conversations.py` líneas 185–226.
+
+| Línea | Excepción que llegó hasta el router | Respuesta |
 |---|---|---|
-| 171 | `guardrails.check_output(result.answer)` | `guardrails/service.py` línea 53 |
-| 177 | `repository.save_turn(...)` | `memory/repository.py` línea 122 y línea 132 |
-| 185–190 | Devuelve `(AgentResult, len(history))` | vuelve al router |
+| 185 | `ConversationNotFound` | 404 |
+| 188 | `OutputGuardrailViolation` | 502 |
+| 194 | `GuardrailViolation` | 422 |
+| 200 | `AgentExecutionError` / `LLMProviderError` | 502 |
+| 215 | Sin errores | 200 |
 
 **Digo:**
-> “De vuelta en `reply`, la respuesta no se entrega todavía. Primero pasa por el guardrail de salida, que rechaza una respuesta vacía o una que parezca contener un secreto, como una cadena que empiece por `sk-` o un texto `OPENROUTER_API_KEY=...`. Si el modelo filtrara una clave, aquí se bloquea y el router devuelve un 502. Si pasa, se guarda el turno con `save_turn`: la pregunta y la respuesta se insertan con un solo `executemany` dentro de una transacción, de manera que o se guardan las dos o no se guarda ninguna, y el historial nunca queda a medias. Finalmente se devuelve una tupla con el resultado ya validado y el número de mensajes de historial que se usaron.”
-
-**Idea clave:** se valida lo que sale del modelo y se persiste de forma atómica.
-
-### 17. `api/conversations.py` líneas 148–226 · El router devuelve la respuesta
-
-**Mostrar:**
-
-| Línea | Excepción | Respuesta |
-|---|---|---|
-| 185 | `ConversationNotFound` | **404** (`require_found`, líneas 81–86) |
-| 188 | `OutputGuardrailViolation` | **502** |
-| 194 | `GuardrailViolation` | **422** |
-| 200 | `AgentExecutionError` / `LLMProviderError` | **502**, con `logger.warning` |
-| 215 | Éxito | **200** |
-
-**Digo:**
-> “Por último volvemos al router. Aquí se ve que es la única capa que conoce HTTP. Las capas internas lanzan excepciones de negocio, y el router las traduce a códigos de estado: conversación inexistente, 404; entrada bloqueada, 422; y fallo del agente, del proveedor o respuesta bloqueada, 502. Hay dos detalles de diseño. El primero es el orden de los `except`: el de `OutputGuardrailViolation` va antes que el de `GuardrailViolation` porque la primera hereda de la segunda; si se invirtiera, la de salida se capturaría como si fuera de entrada. El segundo es que, ante un fallo del agente o del proveedor, se registra el detalle con `logger.warning` pero al cliente solo se le devuelve un mensaje genérico, para no exponer información interna. Si todo sale bien, el router construye el JSON con el `conversation_id`, la respuesta, el modelo, las herramientas usadas y la cantidad de mensajes de contexto, y FastAPI responde con 200.”
-
-**Idea clave:** las excepciones de negocio se traducen a HTTP en un solo lugar, el router.
+> “El router recibe la tupla y arma el JSON con `conversation_id`, `answer`, `model`, `tools_used` y `context_messages`. FastAPI lo valida contra `ConversationReplyResponse` y lo envía por HTTP de vuelta al cliente, que lo ve en Swagger. Si en cualquier punto del viaje se lanzó una excepción, esta es la parada donde se atrapa y se traduce a código HTTP. El orden importa: `OutputGuardrailViolation` se captura antes que `GuardrailViolation` porque hereda de ella.”
 
 ---
 
-## Cierre
+## Resumen del viaje (para cerrar)
 
 **Digo:**
-> “Para resumir el recorrido completo: la pregunta entra por `main.py` y el router, FastAPI la valida con los esquemas, el servicio de conversaciones comprueba que la conversación exista, pasa el guardrail y reúne el historial y las memorias desde SQLite. El agente arma los mensajes y conversa con el modelo a través del proveedor, ejecutando herramientas validadas si hace falta. La respuesta vuelve al servicio, que la revisa con el guardrail de salida y la guarda, y finalmente el router la entrega al cliente traduciendo cualquier error a su código HTTP. Cada capa tiene una responsabilidad clara, y por eso podemos explicar, probar y cambiar cada parte sin tocar las demás.”
+> “Recapitulando: la pregunta entró por FastAPI, el router la validó con los esquemas y llamó al servicio de conversaciones. El servicio fue a SQLite para comprobar la conversación y traer historial y memorias, pasó la pregunta por el guardrail de entrada y se la entregó al agente. El agente armó los mensajes, llamó al proveedor y este salió a OpenRouter. El modelo pidió una herramienta; el agente la ejecutó a través del registro y volvió a preguntar al modelo con el resultado. La respuesta final regresó del proveedor al agente, del agente al servicio, pasó el guardrail de salida, se guardó en SQLite y volvió al router, que la devolvió al cliente. Si en cualquier parada algo falla, el viaje se corta y el router lo traduce a 404, 422 o 502.”
 
-## Si preguntan
+## Dónde puede cortarse el viaje
 
-- **¿Por qué `get_conversation_service` y no un servicio global?** FastAPI inyecta las dependencias por petición, lo que facilita sustituirlas en las pruebas y evita estado compartido.
-- **¿Qué pasa si el modelo no pide herramientas?** El bucle termina en la primera ronda y `tools_used` queda vacío.
-- **¿Por qué dos guardrails?** El de entrada protege al modelo de peticiones maliciosas; el de salida protege al usuario de que el modelo filtre un secreto.
-- **¿Dónde se guarda todo?** En SQLite, con la ruta definida por `MEMORY_DB_PATH` (`core/config.py` línea 34). Las tablas son `conversations`, `messages` y `memories` (`memory/repository.py` línea 26).
-- **Nota:** `.env` contiene la clave privada; no abrirlo ni proyectarlo durante la presentación.
+| Parada | Qué puede fallar | Resultado |
+|---|---|---|
+| Salto 4 (esquemas) | Formato inválido | 422 |
+| Salto 7 (existencia) | Conversación inexistente | 404 |
+| Salto 8 (guardrail entrada) | Entrada vacía o bloqueada | 422 |
+| Saltos 12–15 (proveedor) | Sin clave, timeout, error HTTP | 502 |
+| Salto 15–18 (agente) | Respuesta inválida o límite de rondas | 502 |
+| Salto 19 (guardrail salida) | Respuesta vacía o con posible secreto | 502 |
+
+## Notas
+
+- Si el modelo no pide herramientas, el viaje salta de 15 directamente a 18 y `tools_used` queda vacío.
+- `.env` contiene la clave privada; no abrirlo ni proyectarlo durante la presentación.
